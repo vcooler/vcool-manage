@@ -1,0 +1,16 @@
+{
+  "rules": {
+    "import/no-cycle": "warn",
+    "typescript/no-explicit-any": "warn",
+    "vue/no-unused-vars": "warn"
+  },
+  "globals": {
+    "uni": "readonly",
+    "wx": "readonly"
+  },
+  "env": {
+    "browser": true,
+    "es2021": true,
+    "node": true
+  }
+}

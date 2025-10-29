@@ -1,0 +1,1107 @@
+<template>
+  <div class="pai-editor-inline-wrapper" :style="{ width: width, height: height }">
+    <div class="editor-container" :class="{ 'resizable': resizable }" :style="{ height: containerHeight }">
+      <!-- 工具栏容器 -->
+      <div :id="`${editorId}-toolbar`" class="toolbar-container"></div>
+
+      <div class="editable-wrapper" :style="{ height: contentHeight }">
+        <!-- 自定义 placeholder -->
+        <div v-if="showCustomPlaceholder" class="custom-placeholder">
+          {{ placeholder }}
+        </div>
+        <div
+          :id="editorId"
+          class="editable-content"
+          :contenteditable="!readonly"
+          :style="{ height: '100%' }"
+          @click="handleContentClick"
+          @keyup="handleContentChange"
+          @input="handleContentChange"
+        ></div>
+        
+        <!-- AI 行前图标与浮窗（子组件）- 移到 wrapper 内部避免撑开外层 -->
+        <AiInlineOverlay
+          v-if="aiEnabled"
+          :root-id="`${editorId}-ai-root`"
+          :visible-marker="showAiMarker"
+          :visible-popover="showAiPopover"
+          :top="aiTop"
+          :left="aiLeft"
+          :popover-width="popoverWidth"
+          :popover-offset-left="popoverOffsetLeft"
+          :query="aiQuery"
+          @open="openAiPopover"
+          @close="closeAiPopover"
+          @update:query="val => aiQuery = val"
+          @submit="submitAi"
+        />
+      </div>
+
+      <!-- 自定义状态栏 - 强制显示 -->
+      <div class="status-bar" v-show="showStatusBar" style="display: flex !important;">
+        <div class="status-left">
+          <span class="current-tag" v-if="currentTag">{{ currentTag }}</span>
+        </div>
+        <div class="status-right">
+          <span class="word-count">{{ wordCount }} 字</span>
+        </div>
+      </div>
+
+      <!-- 调整大小的拖拽手柄 -->
+      <div class="resize-handle" v-if="resizable" @mousedown="startResize"></div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, onMounted, onBeforeUnmount, nextTick, computed, watch } from "vue";
+import { 
+  TOOLBAR_HEIGHT,
+  STATUS_BAR_HEIGHT,
+  BORDER_HEIGHT,
+  CONTENT_MIN_HEIGHT,
+  CONTAINER_MIN_HEIGHT,
+  computeWordCount,
+  resolveTagFromNode,
+  scrollToCursor as scrollToCursorUtil,
+  loadTinyMCEScript
+} from "./utils";
+import AiInlineOverlay from './com/AiInlineOverlay.vue';
+
+// 基础props
+const props = defineProps({
+  modelValue: {
+    type: String,
+    default: "",
+  },
+  height: {
+    type: String,
+    default: "auto",
+  },
+  width: {
+    type: String,
+    default: "100%",
+  },
+  readonly: {
+    type: Boolean,
+    default: false,
+  },
+  placeholder: {
+    type: String,
+    default: "请输入内容...",
+  },
+  // 添加TinyMCE相关配置
+  plugins: {
+    type: Array,
+    default: () => ["lists", "link", "image", "table", "code", "fullscreen"],
+  },
+  toolbar: {
+    type: Array,
+    default: () => [
+      "aiToggle | code undo redo | bold italic underline | alignleft aligncenter alignright | bullist numlist | link image table | fullscreen",
+    ],
+  },
+  // 新增配置项
+  resizable: {
+    type: Boolean,
+    default: true,
+  },
+  showStatusBar: {
+    type: Boolean,
+    default: true,
+  },
+  // AI 功能总开关（来自 toolbar 或外部）
+  aiEnabled: {
+    type: Boolean,
+    default: true,
+  },
+});
+
+// 基础事件
+const emit = defineEmits(["update:modelValue", "change", "init", "ready", "resize", "update:aiEnabled"]);
+
+// 本地 AI 开关：可受控也可自控
+const aiState = ref(!!props.aiEnabled);
+watch(() => props.aiEnabled, (val) => {
+  const oldVal = aiState.value;
+  aiState.value = !!val;
+  
+  // 只在实际改变时处理
+  if (oldVal === !!val) return;
+  
+  if (editorInstance.value) {
+    // 当 AI 被禁用时，清除所有 AI 相关的属性
+    if (!val) {
+      try {
+        const body = editorInstance.value.getBody();
+        body.querySelectorAll('[data-ai-hint]')?.forEach(el => el.removeAttribute('data-ai-hint'));
+        body.querySelectorAll('[data-ai-empty]')?.forEach(el => el.removeAttribute('data-ai-empty'));
+      } catch (err) {
+        console.warn('清除 AI 属性时出错:', err);
+      }
+    }
+    
+    // 立即更新 placeholder，AI marker 延迟更新
+    updateCustomPlaceholder();
+    nextTick(() => {
+      updateAiMarker();
+    });
+  }
+}, { immediate: true });
+
+const editorId = ref(
+  `pai-editor-inline-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`
+);
+const editorInstance = ref(null);
+const isEditorReady = ref(false);
+const showCustomPlaceholder = ref(true);
+const editorHasFocus = ref(false);
+
+// 状态栏相关状态
+const currentTag = ref('P');
+const wordCount = ref(0);
+
+// 调整大小相关状态
+const isResizing = ref(false);
+const startY = ref(0);
+const startHeight = ref(0);
+// 存储完整的 CSS 高度值（支持 calc、px、数字等）
+const currentHeight = ref(props.height || '400px');
+
+// AI 行前图标与浮窗状态
+const showAiMarker = ref(false);
+const showAiPopover = ref(false);
+const aiTop = ref(0);
+const aiLeft = ref(32);
+const aiQuery = ref("");
+const popoverWidth = ref(480);
+const popoverOffsetLeft = ref(0);
+
+const computeEditableMetrics = () => {
+  const editable = document.getElementById(editorId.value);
+  if (!editable) return { contentWidth: 0, paddingLeft: 0, paddingRight: 0, rect: null };
+  const rect = editable.getBoundingClientRect();
+  const style = window.getComputedStyle(editable);
+  const pl = parseFloat(style.paddingLeft || '0');
+  const pr = parseFloat(style.paddingRight || '0');
+  const contentWidth = rect.width - pl - pr;
+  return { contentWidth, paddingLeft: pl, paddingRight: pr, rect };
+};
+
+const getCaretRect = () => {
+  if (!editorInstance.value) return null;
+  const editor = editorInstance.value;
+  const sel = editor.selection;
+  const rng = sel ? sel.getRng() : null;
+  if (!rng || typeof rng.getClientRects !== 'function') return null;
+  const rects = rng.getClientRects();
+  return rects && rects.length > 0 ? rects[0] : null;
+};
+
+const updatePopoverLayout = () => {
+  const metrics = computeEditableMetrics();
+  const { contentWidth, paddingLeft, paddingRight, rect: editableRect } = metrics;
+  const caretRect = getCaretRect();
+  const editable = document.getElementById(editorId.value);
+  const wrapperEl = editable ? editable.closest('.editable-wrapper') : null;
+  const wrapperRect = wrapperEl ? wrapperEl.getBoundingClientRect() : (editableRect || { left: 0, width: 0 });
+  if (contentWidth > 0) {
+    if (caretRect && editableRect) {
+      const contentLeftEdge = editableRect.left + paddingLeft;
+      const contentRightEdge = editableRect.left + editableRect.width - paddingRight;
+      const caretLeft = Math.max(contentLeftEdge, Math.min(caretRect.left, contentRightEdge));
+      let width = Math.floor(contentRightEdge - caretLeft);
+      if (!isFinite(width) || width <= 0) width = Math.floor(contentWidth);
+      popoverWidth.value = Math.max(240, width);
+      // 浮窗 left：以光标为基准，减去当前图标的 wrapper 内 left，实现从光标处展开
+      const caretLeftRelToWrapper = caretLeft - wrapperRect.left;
+      popoverOffsetLeft.value = Math.max(0, Math.floor(caretLeftRelToWrapper - aiLeft.value));
+    } else {
+      popoverWidth.value = Math.max(240, Math.floor(contentWidth));
+      // 回退：仍与图标右侧对齐
+      const buttonWidth = 36;
+      const gap = 8;
+      popoverOffsetLeft.value = buttonWidth + gap;
+    }
+  }
+};
+
+// 监听height变化 - 支持各种 CSS 值格式
+watch(() => props.height, (newHeight) => {
+  if (newHeight) {
+    // 直接使用传入的值，支持 calc()、px、数字等
+    currentHeight.value = newHeight;
+  }
+}, { immediate: true });
+
+// aiEnabled 变化时重置状态
+watch(() => aiState.value, (val) => {
+  if (!val) {
+    showAiMarker.value = false;
+    showAiPopover.value = false;
+    aiQuery.value = "";
+  } else {
+    nextTick(() => updateAiMarker());
+  }
+}, { immediate: true });
+
+// 计算容器高度
+const containerHeight = computed(() => {
+  if (props.height === 'auto') {
+    return 'auto';
+  }
+  const height = currentHeight.value;
+  // 如果是纯数字，添加 px 单位
+  if (typeof height === 'number' || !isNaN(Number(height))) {
+    return `${height}px`;
+  }
+  // 否则直接使用（支持 calc、vh、%等）
+  return height;
+});
+
+// 计算内容区域高度 - 确保状态栏始终可见
+const contentHeight = computed(() => {
+  if (props.height === 'auto') {
+    return 'auto';
+  }
+
+  const height = currentHeight.value;
+  const deductHeight = TOOLBAR_HEIGHT + STATUS_BAR_HEIGHT + BORDER_HEIGHT;
+  
+  // 如果是纯数字或可转换为数字的字符串
+  if (typeof height === 'number' || !isNaN(Number(height))) {
+    const totalHeight = Number(height);
+    const calculatedHeight = totalHeight - deductHeight;
+    return `${Math.max(calculatedHeight, CONTENT_MIN_HEIGHT)}px`;
+  }
+  
+  // 如果是 CSS 表达式（如 calc），使用 calc 减去固定高度
+  if (typeof height === 'string') {
+    return `calc(${height} - ${deductHeight}px)`;
+  }
+  
+  return 'auto';
+});
+
+// 处理内容点击
+const handleContentClick = () => {
+  updateCustomPlaceholder();
+  updateCurrentTag();
+  updateAiMarker();
+};
+
+// 更新自定义 placeholder 显示状态
+const updateCustomPlaceholder = () => {
+  if (!editorInstance.value) return;
+  
+  const body = editorInstance.value.getBody();
+  const textContent = (body.textContent || '').trim();
+  const isEmpty = textContent === '' || textContent === '\u00A0'; // 包括 &nbsp;
+  
+  // 检查是否有多个块级元素（即使为空，说明用户已在编辑）
+  const blockElements = body.querySelectorAll('p, div, h1, h2, h3, h4, h5, h6, li, blockquote, pre');
+  const hasMultipleBlocks = blockElements.length > 1;
+  
+  // 逻辑（按优先级）：
+  // 1. 内容不为空 -> 不显示
+  // 2. 有多个块级元素（即使为空） -> 不显示
+  // 3. 内容为空 + AI 启用 + 编辑器有焦点 -> 不显示（优先显示 AI placeholder）
+  // 4. 内容为空 + AI 启用 + 编辑器无焦点 -> 显示默认 placeholder
+  // 5. 内容为空 + AI 未启用 -> 显示默认 placeholder
+  
+  // 快速退出：有内容或多个块，不显示
+  if (!isEmpty || hasMultipleBlocks) {
+    showCustomPlaceholder.value = false;
+    return;
+  }
+  
+  // 内容为空且只有一个块的情况
+  if (aiState.value && editorHasFocus.value) {
+    // AI 启用且有焦点：不显示默认 placeholder，让 AI placeholder 显示
+    showCustomPlaceholder.value = false;
+  } else {
+    // 其他情况：显示默认 placeholder
+    showCustomPlaceholder.value = true;
+  }
+};
+
+// 处理内容变化
+const handleContentChange = () => {
+  updateCustomPlaceholder();
+  updateWordCount();
+  updateCurrentTag();
+  updateAiMarker();
+};
+
+// 开始调整大小
+const startResize = (e) => {
+  isResizing.value = true;
+  startY.value = e.clientY;
+  
+  // 获取容器的实际渲染高度（支持 calc 等表达式）
+  const container = e.target.closest('.editor-container');
+  if (container) {
+    startHeight.value = container.offsetHeight;
+  } else {
+    // 回退：尝试解析 currentHeight
+    const height = currentHeight.value;
+    startHeight.value = typeof height === 'number' ? height : parseInt(height) || 400;
+  }
+  
+  document.addEventListener('mousemove', handleResize);
+  document.addEventListener('mouseup', stopResize);
+  e.preventDefault();
+};
+
+// 处理调整大小 - 确保状态栏始终可见
+const handleResize = (e) => {
+  if (!isResizing.value) return;
+  
+  const deltaY = e.clientY - startY.value;
+  const newHeight = startHeight.value + deltaY;
+  
+  const minHeight = CONTAINER_MIN_HEIGHT;
+  const finalHeight = Math.max(minHeight, newHeight);
+  
+  currentHeight.value = finalHeight;
+  emit('resize', finalHeight);
+};
+
+// 停止调整大小
+const stopResize = () => {
+  isResizing.value = false;
+  document.removeEventListener('mousemove', handleResize);
+  document.removeEventListener('mouseup', stopResize);
+};
+
+// 更新当前标签
+const updateCurrentTag = () => {
+  if (!editorInstance.value) return;
+
+  try {
+    const selection = editorInstance.value.selection;
+    if (selection) {
+      const node = selection.getNode();
+      if (node) {
+        currentTag.value = resolveTagFromNode(node);
+      }
+    }
+  } catch (error) {
+    console.warn('更新当前标签时出错:', error);
+    currentTag.value = 'P';
+  }
+};
+
+// 更新字数统计
+const updateWordCount = () => {
+  if (!editorInstance.value) return;
+
+  try {
+    const content = editorInstance.value.getContent({ format: 'text' });
+    wordCount.value = computeWordCount(content);
+  } catch (error) {
+    console.warn('更新字数统计时出错:', error);
+    wordCount.value = 0;
+  }
+};
+
+// 计算并更新 AI 图标与浮窗位置/显隐
+const isCurrentBlockEmpty = () => {
+  if (!editorInstance.value) return false;
+  try {
+    const editor = editorInstance.value;
+    const node = editor.selection?.getNode();
+    if (!node) return false;
+    const block = editor.dom.getParent(node, 'p,div,li,h1,h2,h3,h4,h5,h6');
+    if (!block) return false;
+    const text = (block.textContent || '').replace(/\u00A0/g, ' ').trim();
+    const onlyBr = block.children.length === 1 && block.children[0].tagName === 'BR';
+    const isEmpty = text.length === 0 && (block.children.length === 0 || onlyBr);
+    return isEmpty;
+  } catch (_) {
+    return false;
+  }
+};
+
+const updateAiMarker = () => {
+  if (!aiState.value) {
+    showAiMarker.value = false;
+    // 清除所有 AI 提示属性
+    if (editorInstance.value) {
+      try {
+        const body = editorInstance.value.getBody();
+        body.querySelectorAll('[data-ai-hint]')?.forEach(el => el.removeAttribute('data-ai-hint'));
+      } catch (_) {}
+    }
+    return;
+  }
+  if (!editorInstance.value || props.readonly) {
+    showAiMarker.value = false;
+    if (!showAiPopover.value) aiTop.value = 0;
+    return;
+  }
+  // AI 只在编辑器有焦点时显示
+  if (!editorHasFocus.value && !showAiPopover.value) {
+    showAiMarker.value = false;
+    // 失去焦点时也清除提示
+    if (editorInstance.value) {
+      try {
+        const body = editorInstance.value.getBody();
+        body.querySelectorAll('[data-ai-hint]')?.forEach(el => el.removeAttribute('data-ai-hint'));
+      } catch (_) {}
+    }
+    return;
+  }
+  const editor = editorInstance.value;
+  const editable = document.getElementById(editorId.value);
+  if (!editable) return;
+
+  // 浮窗打开时，强制显示图标；否则检查是否为空行
+  const shouldShowMarker = (showAiPopover.value || isCurrentBlockEmpty()) ? true : false;
+
+  try {
+    const selection = editor.selection;
+    const rng = selection ? selection.getRng() : null;
+    const node = selection?.getNode();
+    if (!node) return;
+    const block = editor.dom.getParent(node, 'p,div,li,h1,h2,h3,h4,h5,h6') || node;
+    const blockRect = (block.getBoundingClientRect ? block.getBoundingClientRect() : editor.dom.getRect(block));
+    const editableRect = editable.getBoundingClientRect();
+    // 获取 .editable-wrapper（AI 组件的定位父元素）
+    const wrapperEl = editable.closest('.editable-wrapper');
+    const wrapperRect = wrapperEl ? wrapperEl.getBoundingClientRect() : editableRect;
+
+    // 垂直定位：优先用光标 rect（相对 wrapper），否则用块 rect
+    // getBoundingClientRect 返回的是相对视口的位置，两者相减即得到相对位置
+    let top;
+    if (rng && typeof rng.getClientRects === 'function') {
+      const rects = rng.getClientRects();
+      const caretRect = rects && rects.length > 0 ? rects[0] : null;
+      if (caretRect) {
+        // 相对于 wrapper 顶部的位置
+        top = caretRect.top - wrapperRect.top;
+      }
+    }
+    if (top === undefined) {
+      top = blockRect.top - wrapperRect.top;
+    }
+    
+    const microTop = 2;
+    aiTop.value = Math.max(0, top + microTop);
+    
+    // 边界检查：确保 AI 图标在可见区域内
+    const wrapperHeight = wrapperEl ? wrapperEl.clientHeight : 0;
+    const aiButtonHeight = 24; // AI 按钮高度
+    
+    // 最终决定是否显示图标：需要满足基本条件且在可见区域内
+    let finalShowMarker = shouldShowMarker;
+    if (!showAiPopover.value) {
+      // 如果超出可见区域，隐藏图标
+      if (top + aiButtonHeight > wrapperHeight || top < 0) {
+        finalShowMarker = false;
+      }
+    }
+    showAiMarker.value = finalShowMarker;
+
+    // 水平定位：将图标放在光标左侧；退回到块左侧（相对 wrapper）
+    const contentPaddingLeft = 32;
+    const buttonWidth = 36;
+    const gap = 8;
+    const micro = 4;
+    let left;
+    if (rng && typeof rng.getClientRects === 'function') {
+      const rects = rng.getClientRects();
+      const caretRect = rects && rects.length > 0 ? rects[0] : null;
+      if (caretRect) left = Math.max(contentPaddingLeft, caretRect.left - wrapperRect.left - (buttonWidth + gap + micro));
+    }
+    if (left === undefined) {
+      left = Math.max(contentPaddingLeft, (blockRect.left - wrapperRect.left) - (buttonWidth + gap + micro));
+    }
+    aiLeft.value = left;
+
+    // 控制空行提示：仅当当前为空行且显示行前图标，且浮窗未打开时显示
+    const showHint = isCurrentBlockEmpty() && showAiMarker.value && !showAiPopover.value;
+    // 先清除其他块上的提示标记
+    try {
+      const body = editor.getBody();
+      body.querySelectorAll('[data-ai-hint]')?.forEach(el => el.removeAttribute('data-ai-hint'));
+    } catch (_) {}
+    if (showHint) {
+      try { block.setAttribute('data-ai-hint', 'true'); } catch (_) {}
+    }
+  } catch (_) {}
+};
+
+const openAiPopover = () => {
+  if (!aiState.value) return;
+  showAiPopover.value = true;
+  // 打开浮窗时保留图标
+  showAiMarker.value = true;
+  aiQuery.value = "";
+  nextTick(() => updatePopoverLayout());
+};
+
+const closeAiPopover = () => {
+  showAiPopover.value = false;
+  nextTick(() => updateAiMarker());
+};
+
+const submitAi = () => {
+  closeAiPopover();
+};
+
+const isFocusInsideAiOverlay = () => {
+  const root = document.getElementById(`${editorId.value}-ai-root`);
+  const active = document.activeElement;
+  return !!(root && active && root.contains(active));
+};
+
+const isEditorFocused = () => {
+  try {
+    return !!(editorInstance.value && editorInstance.value.hasFocus());
+  } catch (_) {
+    return false;
+  }
+};
+
+// 光标移动后的重布局逻辑
+const relayoutOnCaretMove = () => {
+  if (!showAiPopover.value) return;
+  // 延迟到下一轮事件循环，确保点击浮窗时焦点已经切换
+  setTimeout(() => {
+    if (!showAiPopover.value) return; // 期间可能被其他逻辑关闭
+    // 如果当前焦点在 AI 浮窗内，或编辑器本身未聚焦，则不触发重布局
+    if (isFocusInsideAiOverlay() || !isEditorFocused()) return;
+    // 浮窗已展开，若移动到新行：
+    if (isCurrentBlockEmpty()) {
+      // 空行：隐藏浮窗，仅显示 AI 图标
+      showAiPopover.value = false;
+      showAiMarker.value = true;
+      nextTick(() => updateAiMarker());
+    } else {
+      // 非空：隐藏两者
+      showAiPopover.value = false;
+      showAiMarker.value = false;
+    }
+  }, 0);
+};
+
+// 自动滚动到光标位置
+const scrollToCursor = () => {
+  if (!editorInstance.value) return;
+  scrollToCursorUtil(editorInstance.value);
+  nextTick(() => updateAiMarker());
+};
+
+// 初始化TinyMCE
+const initTinyMCE = async () => {
+  try {
+    if (!window.tinymce) {
+      await loadTinyMCEScript();
+    }
+
+    await nextTick();
+    
+    const delay = Math.random() * 200 + 100;
+    await new Promise(resolve => setTimeout(resolve, delay));
+
+    const editorElement = document.getElementById(editorId.value);
+    if (!editorElement) {
+      console.warn(`编辑器元素 ${editorId.value} 不存在，稍后重试`);
+      setTimeout(() => initTinyMCE(), 500);
+      return;
+    }
+
+    // 根据 aiEnabled 动态过滤 toolbar
+    const toolbarConfig = aiState.value 
+      ? props.toolbar.join(" ")
+      : props.toolbar.map(t => t.replace(/aiToggle\s*\|?\s*/g, '').trim()).join(" ");
+
+    // 准备高度配置（inline 模式下此配置通常被忽略）
+    const heightConfig = typeof currentHeight.value === 'number' 
+      ? currentHeight.value 
+      : (parseInt(currentHeight.value) || 400);
+
+    const config = {
+      selector: `#${editorId.value}`,
+      height: heightConfig,
+      width: props.width,
+      base_url: "/tinymce/js/tinymce/",
+      theme: "silver",
+      skin: "oxide",
+      language: "zh_CN",
+      plugins: props.plugins.join(" "),
+      toolbar: toolbarConfig,
+      license_key: "gpl",
+      branding: false,
+      menubar: false,
+      inline: true,
+      fixed_toolbar_container: `#${editorId.value}-toolbar`,
+      inline_boundaries: false,
+      toolbar_mode: 'sliding',
+      toolbar_sticky: true,
+      toolbar_persist: true,
+      inline_toolbar: false,
+      content_css: '/tinymce/editor-content.css',
+      setup: function (editor) {
+        // 监听焦点事件
+        editor.on("focus", function () {
+          editorHasFocus.value = true;
+          nextTick(() => {
+            updateCustomPlaceholder();
+            updateAiMarker();
+          });
+        });
+
+        editor.on("blur", function () {
+          editorHasFocus.value = false;
+          nextTick(() => {
+            updateCustomPlaceholder();
+            updateAiMarker();
+          });
+        });
+
+        editor.on("Change", function (e) {
+          const content = editor.getContent();
+          updateCustomPlaceholder();
+          emit("update:modelValue", content);
+          emit("change", content, e);
+          
+          nextTick(() => {
+            updateWordCount();
+            updateCurrentTag();
+            scrollToCursor();
+            updateAiMarker();
+            updatePopoverLayout();
+          });
+        });
+
+        editor.on("NodeChange", function () {
+          // 浮窗展开且焦点在其内：忽略
+          if (showAiPopover.value && isFocusInsideAiOverlay()) return;
+          nextTick(() => {
+            updateCurrentTag();
+            updateAiMarker();
+            updatePopoverLayout();
+            relayoutOnCaretMove();
+          });
+        });
+
+        editor.on("SelectionChange", function () {
+          // 浮窗展开且焦点在其内：忽略选择变化
+          if (showAiPopover.value && isFocusInsideAiOverlay()) return;
+          nextTick(() => {
+            updateCurrentTag();
+            updateAiMarker();
+            updatePopoverLayout();
+            relayoutOnCaretMove();
+          });
+        });
+
+        editor.on("KeyUp", function (e) {
+          // 浮窗展开且焦点在其内：忽略键盘事件导致的重布局
+          if (showAiPopover.value && isFocusInsideAiOverlay()) return;
+          updateCustomPlaceholder();
+          if (e.keyCode === 13 || e.keyCode === 38 || e.keyCode === 40 || e.keyCode === 33 || e.keyCode === 34) {
+            nextTick(() => {
+              scrollToCursor();
+            });
+          }
+          nextTick(() => { updateAiMarker(); updatePopoverLayout(); relayoutOnCaretMove(); });
+        });
+
+        editor.on("KeyDown", function (e) {
+          if (e.keyCode === 13) {
+            // Enter 不再唤起浮窗，只做定位更新
+            nextTick(() => {
+              setTimeout(() => {
+                scrollToCursor();
+                updateAiMarker();
+                updatePopoverLayout();
+                relayoutOnCaretMove();
+              }, 10);
+            });
+          }
+          if (e.keyCode === 32) {
+            if (aiState.value && isCurrentBlockEmpty()) {
+              e.preventDefault();
+              e.stopPropagation();
+              nextTick(() => {
+                openAiPopover();
+                updateAiMarker();
+                updatePopoverLayout();
+              });
+            }
+          }
+        });
+
+        // 只在 AI 功能启用时注册 AI 开关按钮
+        if (aiState.value) {
+          editor.ui.registry.addToggleButton('aiToggle', {
+            text: 'AI',
+            tooltip: '切换 AI 行内工具',
+            onAction: () => {
+              const next = !aiState.value;
+              aiState.value = next;
+              emit('update:aiEnabled', next);
+              
+              if (!next) {
+                closeAiPopover();
+                // 清除 AI 相关属性
+                try {
+                  const body = editor.getBody();
+                  body.querySelectorAll('[data-ai-hint]')?.forEach(el => el.removeAttribute('data-ai-hint'));
+                  body.querySelectorAll('[data-ai-empty]')?.forEach(el => el.removeAttribute('data-ai-empty'));
+                } catch (_) {}
+              }
+              
+              // 立即更新（不延迟）
+              updateCustomPlaceholder();
+              // AI Marker 需要在下一帧更新以确保状态同步
+              nextTick(() => {
+                updateAiMarker();
+              });
+            },
+            onSetup: (api) => {
+              api.setActive(!!aiState.value);
+              const stop = watch(() => aiState.value, (val) => api.setActive(!!val));
+              return () => stop();
+            }
+          });
+        }
+      },
+      init_instance_callback: function (editor) {
+        console.log(`编辑器 ${editorId.value} 初始化完成`);
+        editorInstance.value = editor;
+        isEditorReady.value = true;
+        
+        if (props.modelValue) {
+          editor.setContent(props.modelValue);
+        }
+        
+        // 初始化焦点状态
+        editorHasFocus.value = editor.hasFocus();
+        updateCustomPlaceholder();
+
+        try {
+          const body = editor.getBody();
+          if (body && body.firstChild) {
+            editor.selection.setCursorLocation(body.firstChild, 0);
+          } else if (body) {
+            editor.selection.setCursorLocation(body, 0);
+          }
+        } catch (err) {
+          console.warn(`编辑器 ${editorId.value} 设置初始光标失败:`, err);
+        }
+
+        setTimeout(() => {
+          try {
+            const toolbarContainer = document.getElementById(`${editorId.value}-toolbar`);
+            if (toolbarContainer) {
+              toolbarContainer.style.display = 'block';
+              toolbarContainer.style.visibility = 'visible';
+            }
+
+            const container = editor.getContainer();
+            const toolbar = container.querySelector('.tox-toolbar');
+            if (toolbar) {
+              toolbar.style.display = 'flex';
+              toolbar.style.visibility = 'visible';
+              toolbar.style.opacity = '1';
+            }
+
+            updateWordCount();
+            updateCurrentTag();
+            updateAiMarker();
+            
+            console.log(`编辑器 ${editorId.value} 工具栏设置完成`);
+          } catch (error) {
+            console.warn(`编辑器 ${editorId.value} 设置工具栏可见性时出错:`, error);
+          }
+        }, 100);
+        
+        const editable = document.getElementById(editorId.value);
+        const onScroll = () => {
+          requestAnimationFrame(() => {
+            updateAiMarker();
+            updatePopoverLayout();
+          });
+        };
+        if (editable) {
+          editable.addEventListener('scroll', onScroll, { passive: true });
+        }
+        editor._aiScrollHandler = onScroll;
+        
+        emit("init", editor);
+        emit("ready", editor);
+      },
+    };
+
+    await nextTick();
+    window.tinymce.init(config);
+  } catch (error) {
+    console.error(`编辑器 ${editorId.value} 初始化失败:`, error);
+    setTimeout(() => initTinyMCE(), 1000);
+  }
+};
+
+// 销毁编辑器
+const destroyEditor = () => {
+  if (editorInstance.value && window.tinymce) {
+    try {
+      const editable = document.getElementById(editorId.value);
+      const onScroll = editorInstance.value?._aiScrollHandler;
+      if (editable && onScroll) {
+        editable.removeEventListener('scroll', onScroll);
+      }
+      window.tinymce.remove(editorInstance.value);
+    } catch (error) {
+      console.warn("销毁编辑器时出错:", error);
+    }
+    editorInstance.value = null;
+    isEditorReady.value = false;
+  }
+};
+
+// 暴露基础方法
+const getContent = () => {
+  if (editorInstance.value) {
+    return editorInstance.value.getContent();
+  }
+  return "";
+};
+
+const setContent = (content) => {
+  if (editorInstance.value) {
+    editorInstance.value.setContent(content);
+  }
+};
+
+const focus = () => {
+  if (editorInstance.value) {
+    editorInstance.value.focus();
+  }
+};
+
+// 组件挂载后初始化内容
+onMounted(() => {
+  initTinyMCE();
+  const onDocMouseDown = (e) => {
+    const aiRoot = document.getElementById(`${editorId.value}-ai-root`);
+    const editable = document.getElementById(editorId.value);
+    if (showAiPopover.value && aiRoot && !aiRoot.contains(e.target) && editable && !editable.contains(e.target)) {
+      closeAiPopover();
+    }
+  };
+  document.addEventListener('mousedown', onDocMouseDown);
+  // @ts-ignore
+  window[`${editorId.value}_docmd`] = onDocMouseDown;
+});
+
+onBeforeUnmount(() => {
+  destroyEditor();
+  document.removeEventListener('mousemove', handleResize);
+  document.removeEventListener('mouseup', stopResize);
+  const handler = window[`${editorId.value}_docmd`];
+  if (handler) {
+    document.removeEventListener('mousedown', handler);
+    // @ts-ignore
+    window[`${editorId.value}_docmd`] = null;
+  }
+});
+
+defineExpose({
+  getContent,
+  setContent,
+  focus,
+  editor: editorInstance,
+  isReady: isEditorReady,
+  editorId: editorId,
+});
+</script>
+
+<style scoped>
+.pai-editor-inline-wrapper {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+}
+
+.editor-container {
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  background-color: #fff;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: none;
+  transition: border-color 0.15s ease-in-out, box-shadow 0.15s ease-in-out;
+  position: relative;
+  min-height: 116px !important; /* 强制最小高度：工具栏48px + 状态栏36px + 边框2px + 内容30px */
+}
+
+.editor-container:focus-within {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+}
+
+.toolbar-container {
+  min-height: 48px;
+  background: #ffffff;
+  border-bottom: none;
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+  padding: 0;
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  display: flex!important;
+  align-items: center;
+}
+
+.editable-wrapper {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  /* AI 组件使用 absolute 定位，相对于此容器 */
+  /* 不使用 overflow: hidden，避免裁剪 AI 浮窗 */
+}
+
+/* 自定义 placeholder 样式 */
+.custom-placeholder {
+  position: absolute;
+  top: 28px;
+  left: 80px;
+  color: #9ca3af;
+  font-style: normal;
+  pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+  z-index: 1;
+}
+
+.editable-content {
+  min-height: 30px !important; /* 强制最小高度 */
+  padding: 24px 80px;
+  outline: none;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+  color: #333333;
+  background-color: #fff;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.editable-content:focus {
+  outline: none;
+}
+
+/* 禁用原生 placeholder */
+/* .editable-content:empty:before {
+  content: attr(placeholder);
+  color: #9ca3af;
+  font-style: italic;
+  display: inline-block;
+  vertical-align: baseline;
+  line-height: 1.6;
+} */
+
+.editable-content[contenteditable="false"] {
+  cursor: default;
+  user-select: none;
+  background-color: #f9fafb;
+}
+
+/* 状态栏样式 - 强制显示 */
+.status-bar {
+  display: flex !important;
+  justify-content: space-between;
+  align-items: center;
+  height: 25px !important;
+  padding: 0 10px;
+  background: #ffffff;
+  border-top: 1px solid #e5e7eb;
+  border-bottom-left-radius: 6px;
+  border-bottom-right-radius: 6px;
+  font-size: 12px;
+  color: #666666;
+  flex-shrink: 0 !important; /* 确保状态栏不会被压缩 */
+  position: relative; /* 确保状态栏始终在底部 */
+  z-index: 10; /* 确保状态栏在拖拽手柄之上 */
+  min-height: 25px !important; /* 强制最小高度 */
+}
+
+.status-left {
+  display: flex;
+  align-items: center;
+}
+
+.status-right {
+  display: flex;
+  align-items: center;
+}
+
+.current-tag {
+  background: transparent;
+  color: #666666;
+  padding: 4px 8px;
+  border-radius: 3px;
+  font-weight: 500;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  min-width: 20px;
+  text-align: center;
+}
+
+.word-count {
+  font-weight: 400;
+  color: #666666;
+}
+
+/* 调整大小手柄 */
+.resize-handle {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 20px;
+  height: 20px;
+  cursor: nw-resize;
+  z-index: 15; /* 确保拖拽手柄在最上层 */
+}
+
+/* 可调整大小的容器样式 */
+.editor-container.resizable {
+  resize: none;
+  overflow: visible;
+}
+
+/* 移除TinyMCE工具栏边框并增加padding */
+::deep(.tox-toolbar) {
+  border: none !important;
+  border-bottom: none !important;
+  border-top: none !important;
+  box-shadow: none !important;
+  padding: 16px 20px !important;
+}
+
+:deep(.tox-toolbar-overlord) {
+  border: none !important;
+  border-bottom: none !important;
+  border-top: none !important;
+  box-shadow: none !important;
+}
+
+:deep(.tox-editor-header) {
+  border: none !important;
+  border-bottom: none !important;
+  border-top: none !important;
+  box-shadow: none !important;
+}
+</style>

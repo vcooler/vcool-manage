@@ -1,0 +1,41 @@
+# 开发和调试相关文档（本地保留，发布时排除）
+COMPONENT_MAPPING_FIX.md
+FILE_RENAME_SUMMARY.md
+INTEGRATION_COMPLETE.md
+PROJECT_CLEANUP_COMPLETE.md
+CLEANUP_PLAN.md
+ROUTE_REFACTOR_SUMMARY.md
+ROUTER_REFACTOR.md
+ROUTE_AUTH_CONFIG.md
+SETTINGS_FEATURE.md
+PLATFORM_CONFIG.md
+SYSTEM_SETTINGS_COMPLETE.md
+SETTINGS_FIXES.md
+
+# Node modules（自动排除，但明确写出）
+node_modules/
+pnpm-lock.yaml
+package-lock.json
+
+# IDE 和编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 临时文件
+*.tmp
+.temp/
+.cache/
+
+# 日志文件
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# 备份文件
+*.backup
+*.bak
+
